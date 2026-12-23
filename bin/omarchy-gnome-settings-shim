@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+# omarchy:summary=Shim that claims org.gnome.Settings on the session D-Bus
+# omarchy:args=
+# omarchy:hidden=true
+
+# Claims org.gnome.Settings so that Nautilus's "Trash Settings", "File
+# History Settings", "Search Settings" and "Sharing Settings" sidebar
+# actions do not crash with
+#   GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable
+# Omarchy does not ship gnome-control-center, so without this shim the
+# menu items are guaranteed to fail out of the box. The shim replies
+# success and surfaces the relevant gsettings keys in a desktop
+# notification so the user can still reach the setting they were
+# expecting. If gnome-control-center (or another implementation of
+# org.gnome.Settings) is installed later, D-Bus activation will route the
+# call to it instead; this shim is a no-op whenever the name is already
+# owned.
+
+import os
+import subprocess
+import sys
+
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+
+# Each entry maps the first argument of the panel tuple to a (headline,
+# body) notification. Subsections are ignored when present; gnome-
+# control-center would have routed them to a sub-page, but here we point
+# the user at the schema that owns the keys.
+PANEL_NOTIFICATIONS = {
+    "privacy": (
+        "Trash & File History Settings",
+        "Omarchy ships Nautilus without gnome-control-center. Adjust the "
+        "related gsettings keys in a terminal:\n"
+        "  gsettings set org.gnome.desktop.privacy remove-old-trash-files true\n"
+        "  gsettings set org.gnome.desktop.privacy old-files-age 30\n"
+        "  gsettings set org.gnome.desktop.privacy remember-recent-files false\n"
+        "  gsettings set org.gnome.desktop.privacy recent-files-max-age 7",
+    ),
+    "search": (
+        "Search Settings",
+        "Omarchy ships Nautilus without gnome-control-center. Adjust the "
+        "related gsettings keys in a terminal:\n"
+        "  gsettings set org.gnome.desktop.search recursive-search-max-depth 5",
+    ),
+    "sharing": (
+        "Sharing Settings",
+        "Omarchy ships Nautilus without gnome-control-center. There is no "
+        "GTK sharing panel here; configure sharing with the network tools "
+        "Omarchy provides (Samba, KDE Connect, LocalSend).",
+    ),
+}
+
+DEFAULT_HEADLINE = "Settings Panel Unavailable"
+DEFAULT_BODY = (
+    "Omarchy ships Nautilus without gnome-control-center, so the requested "
+    "GNOME Settings panel is not available. Run gsettings to change the "
+    "underlying keys, or install gnome-control-center if you need the full "
+    "UI."
+)
+
+
+def _send_notification(headline, body):
+    # omarchy-notification-send is the only notification channel we know is
+    # present on Omarchy; fall back silently otherwise. Failures here must
+    # not abort the D-Bus reply.
+    try:
+        subprocess.run(
+            [
+                "omarchy-notification-send",
+                "-u",
+                "normal",
+                "-g",
+                "󰒓",
+                headline,
+                body,
+            ],
+            check=False,
+            timeout=5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            f"omarchy-gnome-settings-shim: notification send failed: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _panel_path(panels):
+    # Nautilus sends a list of (panel, [subsection, ...]) tuples; collapse
+    # the first entry to a slash-joined string for display.
+    if not panels:
+        return ""
+    try:
+        head = panels[0]
+        panel = str(head[0])
+        subsections = [str(s) for s in head[1]]
+    except Exception:
+        return "(malformed)"
+    if subsections:
+        return "/".join([panel, *subsections])
+    return panel
+
+
+class GnomeSettingsShim(dbus.service.Object):
+    @dbus.service.method(
+        "org.freedesktop.Application",
+        in_signature="sava{sv}",
+        out_signature="",
+        sender_keyword="sender",
+    )
+    def ActivateAction(self, action_name, panels, kwargs, sender=None):
+        if action_name != "launch-panel":
+            # Only launch-panel is on the wire from Nautilus today. Reply
+            # success for everything else so we never make a working call
+            # worse; the broker already accepted the activation, so the
+            # caller is waiting on us.
+            print(
+                f"omarchy-gnome-settings-shim: ignoring action {action_name!r}",
+                file=sys.stderr,
+            )
+            return
+
+        panel_path = _panel_path(panels)
+        top_panel = panel_path.split("/", 1)[0]
+        info = PANEL_NOTIFICATIONS.get(top_panel)
+        if info is None:
+            headline = DEFAULT_HEADLINE
+            body = f"{DEFAULT_BODY}\n\nRequested panel: {panel_path or '(none)'}"
+        else:
+            headline, body = info
+
+        _send_notification(headline, body)
+
+    @dbus.service.method("org.freedesktop.Application")
+    def Activate(self):
+        # gnome-control-center also implements this; reply success so any
+        # client that races the call against a missing name does not error.
+        return
+
+
+def _quit_after(loop, ms):
+    # Quit after a short window so we exit even if no message arrives.
+    # D-Bus activation only fires when something calls our name, so this
+    # path is only hit by activation races or stray invocations.
+    GLib.timeout_add(ms, loop.quit)
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+
+    bus = dbus.SessionBus()
+    # do_not_queue=True so we do not sit behind a queued owner; if
+    # gnome-control-center shows up later it will own the name and we
+    # never will, which is what we want.
+    bus_name = dbus.service.BusName(
+        "org.gnome.Settings", bus=bus, do_not_queue=True
+    )
+
+    if bus_name.get_name() != "org.gnome.Settings":
+        # Someone else already owns the name; the activation should not
+        # have happened, but bail safely rather than wedge the caller.
+        print(
+            "omarchy-gnome-settings-shim: org.gnome.Settings already owned; "
+            "not starting shim",
+            file=sys.stderr,
+        )
+        return 0
+
+    GnomeSettingsShim(bus, "/org/gnome/Settings")
+
+    loop = GLib.MainLoop()
+    # 2 s is comfortably above the activation-to-delivery latency on a
+    # local session bus, and short enough that we never linger.
+    _quit_after(loop, 2000)
+    loop.run()
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - last-resort guard
+        print(f"omarchy-gnome-settings-shim: fatal: {exc}", file=sys.stderr)
+        sys.exit(1)
